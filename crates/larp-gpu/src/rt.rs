@@ -205,10 +205,16 @@ fn ready() -> Option<&'static Ready> {
         .get_or_init(|| {
             let r = make_ready();
             if r.is_none() {
-                tracing::warn!(
-                    "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
-                     dispatches of the programs translated with host queries are dropped"
-                );
+                if fallback_active() {
+                    tracing::info!(
+                        "host ray tracing: DXR tier 1.0 fallback active (LARP_RT_FALLBACK): using tier10 replacement shaders without inline ray queries"
+                    );
+                } else {
+                    tracing::warn!(
+                        "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
+                         dispatches of the programs translated with host queries are dropped"
+                    );
+                }
             }
             r
         })
@@ -218,6 +224,28 @@ fn ready() -> Option<&'static Ready> {
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
+}
+
+/// Decide whether the Tier 1.0 fallback (without inline RayQuery) should be active.
+/// - `LARP_RT_FALLBACK=1` forces it on;
+/// - `LARP_RT_FALLBACK=0` turns it off;
+/// - without the variable, it activates automatically when the initialized GPU reports DXR < 1.1.
+fn fallback_policy(tier: Option<i32>, env_override: Option<&str>) -> bool {
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => return true,
+        Some("0" | "off" | "false" | "no") => return false,
+        _ => {}
+    }
+    tier.is_some_and(|t| t < D3D12_RAYTRACING_TIER_1_1.0)
+}
+
+/// Returns `true` when replacement shaders should use the `tier10/` variants
+/// (without inline RayQuery or AccelerationStructure bindings).
+pub(crate) fn fallback_active() -> bool {
+    let env = std::env::var("LARP_RT_FALLBACK").ok();
+    let tier = crate::host::initialized(crate::host::host_cell())
+        .and_then(|h| crate::host::raytracing_tier(&h.device));
+    fallback_policy(tier, env.as_deref())
 }
 
 fn make_ready() -> Option<Ready> {
