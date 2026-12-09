@@ -160,7 +160,8 @@ fn replacements() {
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
     println!("cargo:rerun-if-env-changed=LARP_SKIP_TIER10");
-    let skip_tier10 = std::env::var("LARP_SKIP_TIER10").as_deref() == Ok("1");
+    let skip_tier10 = std::env::var("LARP_SKIP_TIER10")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
@@ -198,6 +199,7 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let needs_tier10 = !skip_tier10 && uses_layout && path.with_extension("views").is_file();
         let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
         ]
@@ -207,12 +209,10 @@ fn replacements() {
         .chain((needs_nvidia_od && uses_layout).then(|| {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
         }))
-        // Tier 1.0 uses the same heap layouts, but compiles the inline ray query
-        // path out. These two outputs per layout shader make the 128 variants.
-        .chain((uses_layout && !skip_tier10).then(|| {
-            (out.join("tier10"), Some(1_000_000), "-O3", true)
-        }))
-        .chain((uses_layout && !skip_tier10).then(|| {
+        // Tier 1.0 variants are emitted only for layout shaders with a matching
+        // .views file, and compile the inline ray-query path out.
+        .chain(needs_tier10.then(|| (out.join("tier10"), Some(1_000_000), "-O3", true)))
+        .chain(needs_tier10.then(|| {
             (out.join("tier10").join("heap-2097152"), Some(2_097_152), "-O3", true)
         }))
         .collect();
