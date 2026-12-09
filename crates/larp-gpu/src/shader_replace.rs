@@ -192,7 +192,7 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off()), u8::from(crate::rt::fallback_active())]);
+    hash.update(&[u8::from(switched_off()), crate::rt::fallback_scope_tag()]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -1056,7 +1056,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let use_tier10 = crate::rt::fallback_active();
+    let use_tier10 = crate::rt::fallback_for_shader(hash);
     let tier10_variant = use_tier10
         .then(|| base.tier10.as_deref().and_then(pick_heap_variant))
         .flatten();
