@@ -3959,11 +3959,7 @@ void comp_main()
                     bool _18849;
                     if (_18128)
                     {
-                        #ifdef LARP_NO_RAY_QUERY
-                        uint _13364 = 65535u;
-                        #else
                         uint _13364 = _10935 ? asuint(asfloat(uint4(_738, _738, _738, heap_ByteAddressBuffer(_10921).Load<uint>(((min(((_10917 ? (_10915 << 4u) : 0u) + 64u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w) : _13348;
-                        #endif
                         bool _13368 = _200 ? false : (_202 ? false : (_10908 ? false : (!_10909)));
                         uint _13369 = 16383u & _13352;
                         uint _13371 = _13368 ? _13369 : _13364;

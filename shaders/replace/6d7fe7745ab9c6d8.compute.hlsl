@@ -11887,11 +11887,7 @@ void comp_main()
                                 }
                                 h_rwbuf_171_512[min(_29048, 134217727u)] = asfloat(_29389).xxxx;
                                 h_rwbuf_171_512[min((1u + _29048), 134217727u)] = 0.0f.xxxx;
-                                #ifdef LARP_NO_RAY_QUERY
-                                _29415 = 65535u;
-                                #else
                                 _29415 = asuint(cbv_row(cb_204_4128, cbo_204_4128, 47u)).x;
-                                #endif
                                 _29416 = 65535u;
                             }
                             bool _29422 = 65535u == _29416;

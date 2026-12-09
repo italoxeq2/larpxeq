@@ -1360,11 +1360,7 @@ void comp_main()
                     }
                     else
                     {
-                        #ifdef LARP_NO_RAY_QUERY
-                        uint _1404 = 65535u;
-                        #else
                         uint _1404 = asuint(asfloat(uint4(_583, _583, _583, heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 64u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
-                        #endif
                         uint _3489;
                         uint _3491;
                         uint _3493;

@@ -8433,11 +8433,7 @@ void comp_main()
                                 }
                                 h_RWBuffer_float4_169_512[min(_15284, 134217727u)] = asfloat(_15709).xxxx;
                                 h_RWBuffer_float4_169_512[min((1u + _15284), 134217727u)] = 0.0f.xxxx;
-                                #ifdef LARP_NO_RAY_QUERY
-                                _15743 = 65535u;
-                                #else
                                 _15743 = asuint(asfloat(cb_202_4128.Load<uint>((min((cbo_202_4128 + 752u), 2147483584u) >> 2u) * 4 + 0)));
-                                #endif
                                 _15744 = 65535u;
                             }
                             bool _15749 = 65535u == _15744;
