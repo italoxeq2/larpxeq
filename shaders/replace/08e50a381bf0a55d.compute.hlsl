@@ -5949,7 +5949,11 @@ void comp_main()
                                 uint _18447 = min(asuint(asfloat(table_lists.Load<uint>((_17988 >> 2u) * 4 + 0))), NULL_SLOT);
                                 heap_RWBuffer_float4(_18447)[min(_17997, 134217727u)] = asfloat(_18421).xxxx;
                                 heap_RWBuffer_float4(_18447)[min((1u + _17997), 134217727u)] = 0.0f.xxxx;
+                                #ifdef LARP_NO_RAY_QUERY
+                                _18455 = 65535u;
+                                #else
                                 _18455 = asuint(asfloat(heap_ByteAddressBuffer(_18432).Load<uint>((min(((_18428 ? (_18426 << 4u) : 0u) + 752u), 2147483584u) >> 2u) * 4 + 0)));
+                                #endif
                                 _18456 = 65535u;
                             }
                             uint _18460 = min((((_169 + 608u) >> 5u) << 2u), 2147483584u);

@@ -1244,7 +1244,11 @@ void comp_main()
                         uint _4979 = asuint(asfloat(table_lists.Load<uint>((_931 >> 2u) * 4 + 0)));
                         bool _4981 = (_4979 >> 31u) != 0u;
                         uint _4985 = min((_4981 ? HEAP_VIEW_SLOT : _4979), NULL_SLOT);
+                        #ifdef LARP_NO_RAY_QUERY
+                        uint _4996 = 65535u;
+                        #else
                         uint _4996 = asuint(asfloat(uint4(_592, _592, _592, heap_ByteAddressBuffer(_4985).Load<uint>(((min(((_4981 ? (_4979 << 4u) : 0u) + 64u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
+                        #endif
                         uint _13275;
                         uint _13277;
                         uint _13279;

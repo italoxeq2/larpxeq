@@ -2102,7 +2102,11 @@ void comp_main()
                 bool _12298;
                 if (_11931)
                 {
+                    #ifdef LARP_NO_RAY_QUERY
+                    uint _7346 = 65535u;
+                    #else
                     uint _7346 = _4898 ? asuint(asfloat(uint4(_737, _737, _737, heap_ByteAddressBuffer(_4884).Load<uint>(((min(((_4880 ? (_4878 << 4u) : 0u) + 64u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w) : _7313;
+                    #endif
                     bool _7348 = _4871 ? false : (!_4872);
                     bool _7350 = _198 ? false : (_200 ? false : _7348);
                     uint _7351 = 16383u & _7321;
