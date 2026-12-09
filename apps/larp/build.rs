@@ -112,6 +112,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    no_ray_query: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -120,6 +121,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if no_ray_query {
+        command.arg("-DLARP_NO_RAY_QUERY=1");
     }
     let run = command
         .arg(from)
@@ -155,6 +159,8 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=LARP_SKIP_TIER10");
+    let skip_tier10 = std::env::var("LARP_SKIP_TIER10").as_deref() == Ok("1");
     let mut files = source_files(&sources).unwrap_or_else(|e| {
         panic!(
             "{e}; include `shaders/replace` (also in sparse checkouts); refusing incomplete build"
@@ -165,7 +171,7 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -192,23 +198,31 @@ fn replacements() {
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+        }))
+        // Tier 1.0 uses the same heap layouts, but compiles the inline ray query
+        // path out. These two outputs per layout shader make the 128 variants.
+        .chain((uses_layout && !skip_tier10).then(|| {
+            (out.join("tier10"), Some(1_000_000), "-O3", true)
+        }))
+        .chain((uses_layout && !skip_tier10).then(|| {
+            (out.join("tier10").join("heap-2097152"), Some(2_097_152), "-O3", true)
         }))
         .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        for (dir, heap_size, opt_flag, no_ray_query) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, no_ray_query));
         }
     }
     if !jobs.is_empty() {
@@ -224,10 +238,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, no_ray_query)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, no_ray_query) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
