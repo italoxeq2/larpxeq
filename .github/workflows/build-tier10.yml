@@ -1,0 +1,48 @@
+name: Build Tier 1.0 Shaders
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-tier10:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Force build.rs and compile larp + tier10 shaders
+        shell: pwsh
+        run: |
+          (Get-Item apps/larp/build.rs).LastWriteTime = Get-Date
+          cargo build --release -p larp
+
+      - name: Package larp.exe and tier10 shaders
+        shell: pwsh
+        run: |
+          $rootCount = (Get-ChildItem target/shader-replace/tier10 -File -Filter *.dxil).Count
+          $wideCount = (Get-ChildItem target/shader-replace/tier10/heap-2097152 -File -Filter *.dxil).Count
+          Write-Host "tier10: $rootCount arquivos | heap-2097152: $wideCount arquivos"
+          if ($rootCount -ne 64 -or $wideCount -ne 64) {
+            throw "Contagem inesperada de shaders tier10 ($rootCount / $wideCount)"
+          }
+          New-Item -ItemType Directory -Force dist-tier10 | Out-Null
+          Copy-Item target/release/larp.exe dist-tier10/
+          Copy-Item -Recurse target/shader-replace/tier10 dist-tier10/tier10
+
+      - name: Upload larp.exe and tier10 shaders
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-tier10-windows
+          path: dist-tier10
+          retention-days: 7
+          if-no-files-found: error
