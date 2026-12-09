@@ -715,7 +715,8 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                walks_listed: !crate::rt::fallback_active()
+                    && !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
