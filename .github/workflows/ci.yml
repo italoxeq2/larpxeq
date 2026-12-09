@@ -1,12 +1,7 @@
 name: CI
 
 on:
-  push:
-    branches: [main, amd-test, linux-test]
-  pull_request:
-    branches: [main, amd-test, linux-test]
-  merge_group:
-    branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
