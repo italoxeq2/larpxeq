@@ -253,6 +253,20 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
+fn card_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("LARP_CARD_COPIES_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(CARD_MOST >> 20, |v| v.clamp(0, 4096));
+        if mb != (CARD_MOST >> 20) {
+            tracing::info!(mb, "shadow: card-memory copies ceiling overridden (LARP_CARD_COPIES_MB)");
+        }
+        mb << 20
+    })
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -289,7 +303,10 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
+    if most == 0 {
+        return None;
+    }
     if size < least || size >= 1 << 30 {
         return None;
     }
