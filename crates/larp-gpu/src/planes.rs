@@ -39,6 +39,8 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float shadow_lift;
+    float highlight_rolloff;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -74,11 +76,30 @@ float4 texel(Corner c) : SV_Target {
         col.rgb = linear_to_pq(lin2020 * paper_white_nits);
         return col;
     }
-    if (exposure_mul != 1.0) {
+    if (exposure_mul != 1.0 || shadow_lift > 0.0 || highlight_rolloff > 0.0) {
         if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
         } else {
             float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+            if (shadow_lift > 0.0) {
+                float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
+                if (luma > 1e-5) {
+                    float w = pow(1.0 - saturate(luma), 3.5);
+                    float nonblack = smoothstep(0.0002, 0.004, luma);
+                    float target_luma = luma + nonblack * shadow_lift * 0.03 * w + luma * shadow_lift * 2.2 * w;
+                    float gain = min(target_luma / luma, 4.0);
+                    lin *= gain;
+                }
+            }
+            if (highlight_rolloff > 0.0) {
+                float luma2 = dot(lin, float3(0.2126, 0.7152, 0.0722));
+                float knee = 0.55;
+                if (luma2 > knee) {
+                    float excess = luma2 - knee;
+                    float compressed = knee + excess / (1.0 + excess * (1.0 + highlight_rolloff * 3.0));
+                    lin *= (compressed / luma2);
+                }
+            }
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
@@ -100,9 +121,27 @@ pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
+fn parse_unit_env(name: &str) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
+fn shadow_lift() -> f32 {
+    static LIFT: OnceLock<f32> = OnceLock::new();
+    *LIFT.get_or_init(|| parse_unit_env("LARP_SHADOW_LIFT"))
+}
+
+fn highlight_rolloff() -> f32 {
+    static ROLLOFF: OnceLock<f32> = OnceLock::new();
+    *ROLLOFF.get_or_init(|| parse_unit_env("LARP_HIGHLIGHT_ROLLOFF"))
+}
+
 /// Whether a non-zero exposure offset is currently active.
 pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+    exposure_ev().abs() > 1e-4 || shadow_lift() > 1e-4 || highlight_rolloff() > 1e-4
 }
 
 /// Status string for the F10 settings menu.
@@ -175,7 +214,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -382,7 +421,15 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let lift = if blend { 0.0f32 } else { shadow_lift() };
+        let rolloff = if blend { 0.0f32 } else { highlight_rolloff() };
+        let constants = [
+            exposure_mul.to_bits(),
+            paper_white.to_bits(),
+            flags,
+            lift.to_bits(),
+            rolloff.to_bits(),
+        ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
