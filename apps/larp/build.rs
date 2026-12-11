@@ -177,6 +177,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     rt_counts: bool,
+    no_ray_query: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -200,6 +201,9 @@ fn compile(
     }
     if rt_counts {
         command.arg("-DLARP_RT_COUNTS=1");
+    }
+    if no_ray_query {
+        command.arg("-DLARP_NO_RAY_QUERY=1");
     }
     let run = command
         .arg(from)
@@ -235,6 +239,9 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
+    println!("cargo:rerun-if-env-changed=LARP_SKIP_TIER10");
+    let skip_tier10 = std::env::var("LARP_SKIP_TIER10")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"));
     // The compiler is an input too: a newer dxc can emit different DXIL, and
     // an output kept from the old one would never be rebuilt. The compiler's
     // file is watched (`dxc` finds the one a bare name has on the path, and
@@ -277,7 +284,7 @@ fn replacements() {
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -327,26 +334,35 @@ fn replacements() {
             std::fs::read_to_string(include).ok()
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        let needs_tier10 = !skip_tier10 && uses_layout && path.with_extension("views").is_file();
         let counted = out.join("rt-counts");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool, bool)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, false),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, false)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, false)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, false)
         }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true)))
+        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true, false)))
+        .chain((uses_rt_counts && uses_layout).then(|| {
+            (counted.join("heap-2097152"), Some(2_097_152), "-O3", true, false)
+        }))
+        // Tier 1.0 variants are emitted only for layout shaders with a matching
+        // .views file, and compile the inline ray-query path out.
+        .chain(needs_tier10.then(|| (out.join("tier10"), Some(1_000_000), "-O3", false, true)))
+        .chain(needs_tier10.then(|| {
+            (out.join("tier10").join("heap-2097152"), Some(2_097_152), "-O3", false, true)
+        }))
         .collect();
-        for (dir, heap_size, opt_flag, rt_counts) in variants {
+        for (dir, heap_size, opt_flag, rt_counts, no_ray_query) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts, no_ray_query));
         }
     }
     if !jobs.is_empty() {
@@ -361,10 +377,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts, no_ray_query)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts, no_ray_query) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
