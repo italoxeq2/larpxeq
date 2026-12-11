@@ -761,6 +761,9 @@ pub struct StreamPager {
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
     /// set with the pool's by `xmem_set_stream_budgets`.
     pub categories: usize,
+    /// `g_sys_pause_q`: the title's pause reasons, a byte (the streaming
+    /// pause the pager's loan goes by).
+    pub pause: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1543,6 +1546,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        // `sys_pause_update_q` keeps its requests' bits in this byte; the
+        // kind 2 request (bit 1) is the wait for streaming around a point.
+        pause: 0x744_6278,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,

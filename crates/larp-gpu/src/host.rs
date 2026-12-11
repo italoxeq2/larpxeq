@@ -2420,8 +2420,40 @@ pub fn on_frame_thread(start: fn()) {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    if frame_thread_priority()
+        && let Some(priority) = raised_priority(std::thread::current().name())
+    {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+        // SAFETY: a plain call on our own thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority)) };
+    }
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// `LARP_FRAME_THREAD_PRIORITY=1` (off unless set; ported from port-gellhorn,
+/// GPL-3.0): the frame threads run "above normal", as the title's own main and
+/// submitting threads do, so a title job worker that wakes does not take the
+/// processor from a thread the submitting thread waits for.
+fn frame_thread_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FRAME_THREAD_PRIORITY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("frame threads: above normal priority, the texture thread as it was (LARP_FRAME_THREAD_PRIORITY=1)");
+        }
+        on
+    })
+}
+
+/// The priority [`frame_thread_priority`] gives the frame thread `name`:
+/// "above normal", except the texture thread's, which nothing waits for at once.
+fn raised_priority(name: Option<&str>) -> Option<i32> {
+    const ABOVE_NORMAL: i32 = 1;
+    match name {
+        Some("larp-textures") => None,
+        _ => Some(ABOVE_NORMAL),
     }
 }
 

@@ -119,7 +119,29 @@ pub struct Title {
     /// `g_mem_stream_category_budgets`: [`CATEGORIES`] budgets of eight
     /// bytes each.
     pub categories: usize,
+    /// `g_sys_pause_q`, the title's pause reasons (a byte), of which
+    /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
+    /// loan).
+    pub pause: usize,
 }
+
+/// The bit of `g_sys_pause_q` held while the title holds the game until
+/// the streaming around a point is in (a load, a save, a cut): the only
+/// pause request of kind 2 the title makes.
+pub const STREAMING_PAUSE: u8 = 1 << 1;
+
+/// The least a loan raises the budget by past what its hand-out needs: room
+/// for the next hand-outs of the same wait without a loan each.
+const LOAN_STEP: u64 = 64 << 20;
+
+/// The title's own pool budget and the lowered one ([`lower_budget`]); 0:
+/// none lowered (no loan).
+static OWN: AtomicU64 = AtomicU64::new(0);
+static LOWERED: AtomicU64 = AtomicU64::new(0);
+/// The ceiling of the streaming pause in progress, 0 outside one.
+static CEILING: AtomicU64 = AtomicU64::new(0);
+/// Hand-outs lent since the start.
+static LOANS: AtomicU64 = AtomicU64::new(0);
 
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
@@ -263,6 +285,10 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     BUDGET_FROM.store(from, Relaxed);
+    if stream_loan_on() {
+        OWN.store(own & !0xFFFF, Relaxed);
+        LOWERED.store(asked, Relaxed);
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -341,6 +367,68 @@ impl Locked {
         // SAFETY: as above.
         unsafe { (self.0.budget as *const u64).read_volatile() }
     }
+    fn set_budget(&self, v: u64) {
+        // SAFETY: the title's pool budget, eight bytes in its image; the
+        // title reads it under the lock this holds.
+        unsafe { (self.0.budget as *mut u64).write_volatile(v) }
+    }
+    /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]).
+    fn streaming_pause(&self) -> bool {
+        // SAFETY: the title's pause reasons, a byte in its image; a read
+        // without its lock sees the byte before or after a change.
+        self.0.pause != 0 && unsafe { (self.0.pause as *const u8).read_volatile() } & STREAMING_PAUSE != 0
+    }
+    /// A hand-out of `asked` bytes does not fit under the lowered budget:
+    /// in the title's streaming pause the budget is raised to fit it, up
+    /// to the title's own ([`loan`]), true. Refused there, the title takes
+    /// its pool for deadlocked and ends the game (`int3`, exception
+    /// 0x80000003 at title+0x2279daa, with `al` = 2, the pause byte).
+    /// False outside the pause or where no budget was lowered.
+    fn lend(&self, asked: u64) -> bool {
+        let lowered = LOWERED.load(Relaxed);
+        if lowered == 0 || !self.streaming_pause() {
+            return false;
+        }
+        let budget = self.budget();
+        let own = OWN.load(Relaxed);
+        if CEILING.swap(own, Relaxed) == 0 {
+            tracing::info!(
+                "streamed memory: the title holds the game for streaming with its pool full at {} MB: hand-outs \
+                 past the budget are lent in this pause, up to the title's own {} MB (LARP_STREAM_LOAN)",
+                budget >> 20,
+                own >> 20
+            );
+        }
+        let Some(to) = loan(self.used(), asked, budget, own) else {
+            return false;
+        };
+        self.set_budget(to);
+        LOANS.fetch_add(1, Relaxed);
+        true
+    }
+    /// Outside the streaming pause, a budget raised in one steps back down
+    /// with the use ([`repaid`]) to the lowered one.
+    fn repay(&self) {
+        let lowered = LOWERED.load(Relaxed);
+        if lowered == 0 || (CEILING.load(Relaxed) == 0 && self.budget() <= lowered) || self.streaming_pause() {
+            return;
+        }
+        let budget = self.budget();
+        if CEILING.swap(0, Relaxed) != 0 {
+            tracing::info!(
+                loans = LOANS.load(Relaxed),
+                "streamed memory: the streaming pause is over with the budget at {} MB (in use {} MB); it steps \
+                 back to {} MB as the use falls",
+                budget >> 20,
+                self.used() >> 20,
+                lowered >> 20
+            );
+        }
+        let to = repaid(budget, lowered, self.used());
+        if to != budget {
+            self.set_budget(to);
+        }
+    }
     fn starve(&self) {
         // SAFETY: the title's flag, a byte in its image.
         unsafe { (self.0.starved as *mut u8).write_volatile(1) }
@@ -355,6 +443,31 @@ impl Locked {
             }
         }
     }
+}
+
+/// The budget a hand-out of `asked` bytes raises the pool's to in the
+/// streaming pause, with `used` in use: enough for it and [`LOAN_STEP`]
+/// more, at most `ceiling`, never under `budget`; `None` where it would not
+/// fit under `ceiling`. Multiples of 64 KiB, as the title counts its use.
+fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
+    let need = used.checked_add(asked)?;
+    (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP).min(ceiling).max(budget)) & !0xFFFF)
+}
+
+/// The budget once the streaming pause is over, with `used` in use: down
+/// to the use (in 64 KiB) or to the `lowered` one, whichever is more, and
+/// never up.
+fn repaid(budget: u64, lowered: u64, used: u64) -> u64 {
+    budget.min(lowered.max(used.saturating_add(0xFFFF) & !0xFFFF))
+}
+
+/// Whether the budget is lent in the title's streaming pause
+/// (`LARP_STREAM_LOAN`, on unless `0` or `off`).
+fn stream_loan_on() -> bool {
+    !std::env::var("LARP_STREAM_LOAN").is_ok_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off")
+    })
 }
 
 /// What a block was handed out for.
@@ -715,7 +828,7 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        if t.used() == t.budget() {
+        if t.used() >= t.budget() && !t.lend(PAGE as u64) {
             refuse(REFUSED_BUDGET, asked);
             return None;
         }
@@ -819,6 +932,22 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
+    // SAFETY: the caller's contract, passed on.
+    let ok = unsafe { alloc_map_locked(map) };
+    // The title's lock is let go by now: a refused caller may wait here.
+    if ok {
+        refusal_backoff::reset();
+    } else {
+        refusal_backoff::refused();
+    }
+    ok
+}
+
+/// [`alloc_map`] under the title's pager lock.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn alloc_map_locked(map: *mut u8) -> bool {
     let t = Locked::take();
     // SAFETY: the map's header and chunks, by the contract.
     let (virtuals, physicals) = unsafe { (usize::from(map.read()), usize::from(map.add(1).read())) };
@@ -838,7 +967,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         }
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
-    if t.used().wrapping_add(total) > t.budget() {
+    t.repay();
+    if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
         t.starve();
         refuse(REFUSED_BUDGET, total);
         return false;
@@ -910,6 +1040,16 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // SAFETY: the caller's contract, passed on.
+    unsafe { free_map_locked(map) };
+    refusal_backoff::freed();
+}
+
+/// [`free_map`] under the title's pager lock.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn free_map_locked(map: *mut u8) {
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -955,6 +1095,7 @@ pub unsafe fn free_map(map: *mut u8) {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
+    t.repay();
 }
 
 /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
@@ -1205,6 +1346,12 @@ pub(crate) fn line(frames: f64) {
         let (used, budget) = title_use();
         let from = budget_from(BUDGET_FROM.load(Relaxed));
         tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        static WAITS_SAID: AtomicU64 = AtomicU64::new(0);
+        let waits = refusal_backoff::WAITS.load(Relaxed);
+        let new = waits - WAITS_SAID.swap(waits, Relaxed);
+        if new > 0 {
+            tracing::info!(waits = new, "streamed memory: refused threads waited for a release instead of asking again at once (LARP_PAGER_BACKOFF)");
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1261,6 +1408,17 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loan_fits_the_hand_out_and_a_step_up_to_the_ceiling() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(loan(2200 * MIB, 4 * MIB, 2200 * MIB, 3977 * MIB), Some(2268 * MIB));
+        assert_eq!(loan(3970 * MIB, 4 * MIB, 3970 * MIB, 3977 * MIB), Some(3977 * MIB));
+        assert_eq!(loan(3976 * MIB, 4 * MIB, 3976 * MIB, 3977 * MIB), None);
+        assert_eq!(repaid(3000 * MIB, 2200 * MIB, 2500 * MIB), 2500 * MIB);
+        assert_eq!(repaid(3000 * MIB, 2200 * MIB, 1800 * MIB), 2200 * MIB);
+        assert_eq!(repaid(2200 * MIB, 2200 * MIB, 2600 * MIB), 2200 * MIB);
+    }
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1421,5 +1579,115 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+}
+
+/// A refused hand-out the title asks for again at once, and again: with the
+/// budget full (a 2200 MB budget saw 4 to 31 million refusals a minute) its
+/// streaming threads spin on [`alloc_map`] and take whole cores from the
+/// frame. After [`STREAK`] refusals in a row with nothing given back between
+/// them, a thread waits until a release ([`free_map`]) or [`WAIT`], whichever
+/// comes first. The title's lock is not held while it waits. After
+/// `larpcity/larp#3746` as `skuza-oss/vodka` (`pager.rs`, GPL-3.0) ports it,
+/// written smaller here: one generation and one condition for all.
+/// `LARP_PAGER_BACKOFF=0` turns it off.
+mod refusal_backoff {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    /// Refusals in a row, with no release between them, before a wait.
+    const STREAK: u32 = 16;
+    /// The longest wait.
+    const WAIT: Duration = Duration::from_millis(1);
+
+    static FREED: AtomicU64 = AtomicU64::new(0);
+    static WAITERS: AtomicUsize = AtomicUsize::new(0);
+    static WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+    /// Waits so far (for the log).
+    pub(super) static WAITS: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// The release generation the streak began in, and its length.
+        static RUN: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
+    }
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_PAGER_BACKOFF").map_or(true, |v| v.trim() != "0");
+            tracing::info!(on, "streamed memory: refused hand-outs asked again at once wait for a release (LARP_PAGER_BACKOFF)");
+            on
+        })
+    }
+
+    /// Whether a thread at `streak` refusals in a row waits.
+    pub(super) fn should_wait(streak: u32) -> bool {
+        streak > STREAK
+    }
+
+    pub(super) fn reset() {
+        RUN.with(|r| {
+            if r.get().1 != 0 {
+                r.set((0, 0));
+            }
+        });
+    }
+
+    pub(super) fn refused() {
+        if !on() {
+            return;
+        }
+        let generation = FREED.load(Ordering::Acquire);
+        let streak = RUN.with(|r| {
+            let (g, n) = r.get();
+            let n = if n == 0 || g != generation { 1 } else { n.saturating_add(1) };
+            r.set((generation, n));
+            n
+        });
+        if !should_wait(streak) {
+            return;
+        }
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        WAITERS.fetch_add(1, Ordering::SeqCst);
+        let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = WAKE
+            .1
+            .wait_timeout_while(guard, WAIT, |_| FREED.load(Ordering::Acquire) == generation);
+        WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn freed() {
+        FREED.fetch_add(1, Ordering::AcqRel);
+        if WAITERS.load(Ordering::SeqCst) != 0 {
+            let _guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            WAKE.1.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn waits_only_past_the_streak() {
+            assert!(!super::should_wait(1));
+            assert!(!super::should_wait(16));
+            assert!(super::should_wait(17));
+        }
+
+        #[test]
+        fn a_release_ends_a_wait_and_the_streak() {
+            for _ in 0..20 {
+                super::refused();
+            }
+            let before = super::FREED.load(std::sync::atomic::Ordering::Relaxed);
+            super::freed();
+            assert_eq!(super::FREED.load(std::sync::atomic::Ordering::Relaxed), before + 1);
+            // The next refusal starts a new streak: no wait.
+            let waits = super::WAITS.load(std::sync::atomic::Ordering::Relaxed);
+            super::refused();
+            assert_eq!(super::WAITS.load(std::sync::atomic::Ordering::Relaxed), waits);
+            super::reset();
+        }
     }
 }
