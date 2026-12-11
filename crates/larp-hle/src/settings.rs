@@ -826,6 +826,9 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
+    if let Some(bits) = dyn_lod::tick(LOD_WANT.load(Ordering::Relaxed)) {
+        LOD_WANT.store(bits, Ordering::Relaxed);
+    }
     let want = LOD_WANT.load(Ordering::Relaxed);
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
@@ -836,6 +839,123 @@ pub fn lod_scale_once() {
             f32::from_bits(want),
             f32::from_bits(was)
         );
+    }
+}
+
+/// Dynamic object detail distance (`LARP_DYN_LOD=low,high,min,max`, e.g.
+/// `15,19,0.25,0.75`): the world LOD scale [`lod_scale_once`] holds is made
+/// smaller while the title's frames run under `low` a second and larger,
+/// slowly, while they run over `high`, between `min` and `max`. The frames
+/// are counted here: [`asking`] runs once a frame of the world. Draws follow
+/// the scale (0.5 drew about a quarter fewer than 1.0 on a GTX 1660), so a
+/// heavy street costs distance of detail instead of frame rate.
+mod dyn_lod {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Frames counted over this long before each decision.
+    const WINDOW: Duration = Duration::from_secs(2);
+    /// A frame longer than this (a load, a pause, a menu) starts a new window.
+    const GAP: Duration = Duration::from_millis(400);
+
+    #[derive(Clone, Copy)]
+    struct Config {
+        low: f32,
+        high: f32,
+        min: f32,
+        max: f32,
+    }
+
+    struct Gov {
+        scale: f32,
+        last: Option<Instant>,
+        start: Option<Instant>,
+        frames: u32,
+        changes: u32,
+    }
+
+    static GOV: Mutex<Option<Gov>> = Mutex::new(None);
+
+    fn config() -> Option<Config> {
+        static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            let text = std::env::var("LARP_DYN_LOD").ok()?;
+            let v: Vec<f32> = text.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let c = match v.as_slice() {
+                [low, high, min, max] => Config { low: *low, high: *high, min: *min, max: *max },
+                _ => {
+                    tracing::warn!(value = %text, "LARP_DYN_LOD: expected low,high,min,max (e.g. 15,19,0.25,0.75); off");
+                    return None;
+                }
+            };
+            let ok = c.low > 1.0 && c.high > c.low && c.min > 0.05 && c.max >= c.min;
+            if !ok {
+                tracing::warn!(value = %text, "LARP_DYN_LOD: out of range; off");
+                return None;
+            }
+            tracing::info!(
+                low = c.low, high = c.high, min = c.min, max = c.max,
+                "dynamic object detail distance: on (the world LOD scale follows the frame rate)"
+            );
+            Some(c)
+        })
+    }
+
+    /// One frame of the world: the scale to hold from now on, as f32 bits,
+    /// when the governor is on (`None` when it is off).
+    pub(super) fn tick(asked: u32) -> Option<u32> {
+        // Frames are counted only where the hold runs once a frame (the
+        // update's condition hooked), not from the half-second thread.
+        if !super::live() {
+            return None;
+        }
+        let c = config()?;
+        let now = Instant::now();
+        let mut slot = GOV.lock().unwrap_or_else(|e| e.into_inner());
+        let g = slot.get_or_insert_with(|| {
+            let from = if asked == 0 { c.max } else { f32::from_bits(asked) };
+            Gov { scale: from.clamp(c.min, c.max), last: None, start: None, frames: 0, changes: 0 }
+        });
+        let gap = g.last.is_none_or(|last| now.duration_since(last) > GAP) || super::menu_open();
+        g.last = Some(now);
+        if gap {
+            g.start = Some(now);
+            g.frames = 0;
+            return Some(g.scale.to_bits());
+        }
+        g.frames += 1;
+        let start = *g.start.get_or_insert(now);
+        let elapsed = now.duration_since(start);
+        if elapsed < WINDOW {
+            return Some(g.scale.to_bits());
+        }
+        let fps = g.frames as f32 / elapsed.as_secs_f32();
+        g.start = Some(now);
+        g.frames = 0;
+        let was = g.scale;
+        let next = if fps < c.low {
+            // Far under: a bigger step down.
+            let step = if fps < c.low - 3.0 { 0.75 } else { 0.87 };
+            (was * step).max(c.min)
+        } else if fps > c.high {
+            (was * 1.05).min(c.max)
+        } else {
+            was
+        };
+        if (next - was).abs() > 1e-4 {
+            g.scale = next;
+            g.changes += 1;
+            if g.changes <= 30 || g.changes % 25 == 0 {
+                tracing::info!(
+                    fps = format_args!("{fps:.1}"),
+                    from = format_args!("{was:.3}"),
+                    to = format_args!("{next:.3}"),
+                    changes = g.changes,
+                    "dynamic object detail distance"
+                );
+            }
+        }
+        Some(g.scale.to_bits())
     }
 }
 
