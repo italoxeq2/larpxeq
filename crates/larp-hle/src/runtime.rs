@@ -142,6 +142,12 @@ impl Title {
     pub fn settings_file(&self) -> PathBuf {
         self.storage.with_file_name("settings.ini")
     }
+
+    /// Where achievements are stored: beside persistent local storage.
+    pub fn achievements_file(&self) -> PathBuf {
+        self.storage.with_file_name("achievements.json")
+    }
+    
 }
 
 #[cfg(test)]
