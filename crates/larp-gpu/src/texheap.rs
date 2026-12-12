@@ -45,7 +45,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        sized: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -90,6 +96,19 @@ fn override_block_bytes() -> Option<u64> {
     Some(mb << 20)
 }
 
+/// Whether the textures that are no targets are kept apart by size, each
+/// class in heaps of its own size (`d3d12ma/shim.cpp`); `LARP_TEXHEAP_SIZED=0`
+/// keeps them in one pool.
+fn sized() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TEXHEAP_SIZED")
+            .is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"));
+        tracing::info!(on, "placed textures: kept apart by size (LARP_TEXHEAP_SIZED)");
+        on
+    })
+}
+
 /// The heap size chosen at the allocator's making ([`block_for`]).
 static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
 
@@ -121,7 +140,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let block = override_block_bytes().unwrap_or_else(|| block_for(dedicated));
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        block,
+                        sized().into(),
+                        &mut allocator,
+                    )
+                    .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
