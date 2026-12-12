@@ -110,6 +110,9 @@ RWByteAddressBuffer rt_instances0 : register(u248, space1);
 // RT_NONE (no copy, or no such triangle in it).
 uint rt_triangle(uint copy, uint geometry, uint primitive)
 {
+#ifdef LARP_NO_RAY_QUERY
+    return RT_NONE;
+#else
     if (copy == RT_NONE)
         return RT_NONE;
     uint geometries = rt_pool.Load(copy);
@@ -119,6 +122,7 @@ uint rt_triangle(uint copy, uint geometry, uint primitive)
     if (primitive >= first.y - first.x)
         return RT_NONE;
     return copy + 4u * (geometries + 2u) + 36u * (first.x + primitive);
+#endif
 }
 #ifdef LARP_RT_COUNTS
 RWByteAddressBuffer rt_counts : register(u252, space1);

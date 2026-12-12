@@ -81,6 +81,15 @@ pub(crate) fn block_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
 }
 
+fn override_block_bytes() -> Option<u64> {
+    let mb = std::env::var("LARP_TEXHEAP_BLOCK_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())?
+        .clamp(8, 256);
+    tracing::info!(mb, "placed textures: heap block size overridden (LARP_TEXHEAP_BLOCK_MB)");
+    Some(mb << 20)
+}
+
 /// The heap size chosen at the allocator's making ([`block_for`]).
 static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
 
@@ -109,7 +118,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
-                    let block = block_for(dedicated);
+                    let block = override_block_bytes().unwrap_or_else(|| block_for(dedicated));
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;

@@ -42,9 +42,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, M128A};
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualAlloc, VirtualProtect, VirtualQuery,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
@@ -111,6 +111,16 @@ enum Op {
     ZeroLoop {
         limit: usize,
     },
+    /// The title's other zeroing loop, faulting at its `clzero`: `mov rax,
+    /// ptr` at `start`, `add ptr, 40h`, `clzero` (64-bit address), `cmp ptr,
+    /// limit`, `jb` back to `start`. `ptr` and `limit` are general
+    /// registers' numbers; `after` is the address after the `clzero`.
+    ZeroLoopPtr {
+        ptr: usize,
+        limit: usize,
+        start: u64,
+        after: u64,
+    },
     Rdpru,
     /// `rdpid`, into the general register of this number.
     Rdpid {
@@ -145,6 +155,10 @@ enum Op {
     Patched {
         mwaitx: bool,
     },
+    /// A `jmp rel32` to a stub of [`patch_zero_loop`] where a `clzero` loop
+    /// faulted: another thread put it over the loop after this one faulted on
+    /// it, so the thread resumes at the same address.
+    ClzeroPatched,
 }
 
 /// Where an `extrq` or `insertq` takes its field's length and index from.
@@ -172,6 +186,8 @@ impl Op {
             Op::Insertq { .. } => ("insertq", 1 << 8),
             Op::Replaced => ("replaced clwb", 1 << 9),
             Op::Patched { .. } => ("patched wait", 1 << 10),
+            Op::ClzeroPatched => ("replaced clzero loop", 1 << 11),
+            Op::ZeroLoopPtr { .. } => ("clzero pointer loop", 1 << 12),
         }
     }
 
@@ -179,7 +195,7 @@ impl Op {
     /// `mwaitx` (a patched site's counting as its instruction's), the rest.
     fn tally(self) -> usize {
         match self {
-            Op::Clzero { .. } | Op::ZeroLoop { .. } => 0,
+            Op::Clzero { .. } | Op::ZeroLoop { .. } | Op::ZeroLoopPtr { .. } | Op::ClzeroPatched => 0,
             Op::Monitorx | Op::Patched { mwaitx: false } => 1,
             Op::Mwaitx | Op::Patched { mwaitx: true } => 2,
             _ => 3,
@@ -214,6 +230,13 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
             Tail::Loop { limit, end } => {
                 return Decoded {
                     op: Some(Op::ZeroLoop { limit }),
+                    next: end,
+                    short: false,
+                };
+            }
+            Tail::PtrLoop { ptr, limit, start, end } => {
+                return Decoded {
+                    op: Some(Op::ZeroLoopPtr { ptr, limit, start, after: next }),
                     next: end,
                     short: false,
                 };
@@ -275,6 +298,9 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
             if ins.len() == 2 && CLWB_LEN.contains(&ins.near_branch_target().wrapping_sub(ip)) =>
         {
             Some(Op::Replaced)
+        }
+        Code::Jmp_rel32_64 if ins.len() == 5 && in_stubs(ins.near_branch_target()) => {
+            Some(Op::ClzeroPatched)
         }
         // Neither faults: only a patch made after the fault puts them there.
         _ if bytes.starts_with(&MONITORX_PATCHED) => Some(Op::Patched { mwaitx: false }),
@@ -406,6 +432,15 @@ enum Tail {
         limit: usize,
         end: u64,
     },
+    /// `cmp ptr, limit` and a `jb` to `start`, 7 to 10 bytes before the
+    /// `clzero`: the end of the other zeroing loop ([`Op::ZeroLoopPtr`]),
+    /// if the bytes from `start` are its head ([`ptr_loop_head`]).
+    PtrLoop {
+        ptr: usize,
+        limit: usize,
+        start: u64,
+        end: u64,
+    },
     Not,
     /// The bytes end before the loop could be told from other code.
     Short,
@@ -430,7 +465,31 @@ fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
         && add.op0_register() == Register::RAX
         && add.try_immediate(1).is_ok_and(|v| v == LINE);
     if !adds {
-        return Tail::Not;
+        // The other loop: `cmp ptr, limit; jb start`, `start` the `mov rax,
+        // ptr` (3 bytes) and `add ptr, 40h` (4 or 7) before the `clzero`.
+        let cmp = add;
+        let usable = |r: Register| r.is_gpr64() && r != Register::RAX && r != Register::RSP;
+        let regs = match cmp.code() {
+            Code::Cmp_rm64_r64 | Code::Cmp_r64_rm64
+                if cmp.op0_kind() == OpKind::Register
+                    && cmp.op1_kind() == OpKind::Register
+                    && usable(cmp.op0_register())
+                    && usable(cmp.op1_register())
+                    && cmp.op0_register() != cmp.op1_register() =>
+            {
+                gpr_number(cmp.op0_register()).zip(gpr_number(cmp.op1_register()))
+            }
+            _ => None,
+        };
+        let Some((ptr, limit)) = regs else { return Tail::Not };
+        let Some(jb) = next() else { return Tail::Short };
+        let start = jb.near_branch_target();
+        let back = at.wrapping_sub(start);
+        return if matches!(jb.code(), Code::Jb_rel8_64 | Code::Jb_rel32_64) && (7..=10).contains(&back) {
+            Tail::PtrLoop { ptr, limit, start, end: jb.next_ip() }
+        } else {
+            Tail::Not
+        };
     }
     let Some(cmp) = next() else {
         return Tail::Short;
@@ -456,6 +515,74 @@ fn zero_loop(decoder: &mut Decoder<'_>, at: u64) -> Tail {
     } else {
         Tail::Not
     }
+}
+
+/// Whether `head`, the bytes from `start` up to a `clzero`, are `mov rax,
+/// ptr` and `add ptr, 40h` and nothing else: the head of
+/// [`Op::ZeroLoopPtr`].
+fn ptr_loop_head(head: &[u8], start: u64, ptr: usize) -> bool {
+    let mut decoder = Decoder::with_ip(64, head, start, DecoderOptions::NONE);
+    let mov = decoder.decode();
+    let add = decoder.decode();
+    let is_ptr = |r: Register| gpr_number(r) == Some(ptr);
+    !mov.is_invalid()
+        && !add.is_invalid()
+        && decoder.position() == head.len()
+        && matches!(mov.code(), Code::Mov_rm64_r64 | Code::Mov_r64_rm64)
+        && mov.op0_kind() == OpKind::Register
+        && mov.op1_kind() == OpKind::Register
+        && mov.op0_register() == Register::RAX
+        && is_ptr(mov.op1_register())
+        && matches!(add.code(), Code::Add_rm64_imm8 | Code::Add_rm64_imm32)
+        && add.op0_kind() == OpKind::Register
+        && is_ptr(add.op0_register())
+        && add.try_immediate(1).is_ok_and(|v| v == LINE)
+}
+
+/// The room [`patch_zero_loop`] writes its stubs to, near the title's code.
+const STUBS_LEN: u64 = 64 << 10;
+/// [`STUBS`] when no room within reach of the title's code was had.
+const NO_STUBS: u64 = 1;
+/// Where the stubs' room starts: 0 before the first patch.
+static STUBS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `at` lies in the stubs' room.
+fn in_stubs(at: u64) -> bool {
+    let base = STUBS.load(std::sync::atomic::Ordering::Acquire);
+    base > NO_STUBS && (base..base + STUBS_LEN).contains(&at)
+}
+
+/// `jmp rel32` at `at` to `to`, if it reaches.
+fn jump(at: u64, to: u64) -> Option<[u8; 5]> {
+    let rel = i32::try_from(to.wrapping_sub(at.wrapping_add(5)) as i64).ok()?;
+    let [a, b, c, d] = rel.to_le_bytes();
+    Some([0xe9, a, b, c, d])
+}
+
+/// port-gellhorn: the title's zeroing loop ([`Op::ZeroLoop`]: `clzero`,
+/// `add rax, 40h`, `cmp rax, limit`, `jb` back) as plain x86-64 at `stub`,
+/// which jumps to `back`, the address after the `jb`: RAX run to where the
+/// loop leaves it, the lines it passes zeroed in one `rep stosb`, the flags
+/// of its last `cmp`, every other register as it was. None when `limit` is
+/// RAX or RSP.
+fn zero_loop_stub(limit: usize, stub: u64, back: u64) -> Option<Vec<u8>> {
+    if limit == 0 || limit == 4 || limit > 15 {
+        return None;
+    }
+    let l = limit as u8;
+    let cmp = [0x48 | ((l >> 3) << 2), 0x39, 0xc0 | ((l & 7) << 3)]; // cmp rax, limit
+    let mut code = vec![0x9c, 0x51, 0x57, 0x50]; // pushfq; push rcx; push rdi; push rax
+    code.extend([0x48, 0x83, 0xc0, 0x40]); // add rax, 40h
+    code.extend(cmp);
+    code.extend([0x72, 0xf7]); // jb to the add
+    code.extend([0x5f, 0x48, 0x89, 0xc1, 0x48, 0x29, 0xf9]); // pop rdi (RAX at the start); mov rcx, rax; sub rcx, rdi
+    code.extend([0x48, 0x83, 0xe7, 0xc0]); // and rdi, -64
+    code.extend([0x50, 0x31, 0xc0, 0xfc, 0xf3, 0xaa, 0x58]); // push rax; xor eax, eax; cld; rep stosb; pop rax
+    code.extend([0x5f, 0x59, 0x9d]); // pop rdi; pop rcx; popfq
+    code.extend(cmp);
+    let end = stub + code.len() as u64;
+    code.extend(jump(end, back)?);
+    Some(code)
 }
 
 /// A 64-bit general register's number in the encoding (RAX 0 to R15 15).
@@ -675,6 +802,71 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 /// ([`patch_wait`]) or replacing an `insertq` ([`insertq_thunk`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
+/// The bytes of the stubs' room taken (under [`REPLACING`]).
+#[cfg(windows)]
+static STUBS_USED: AtomicU64 = AtomicU64::new(0);
+
+/// port-gellhorn: `LARP_CLZERO_PATCH=1` (off unless set): the title's
+/// zeroing loop ([`Op::ZeroLoop`]) is replaced the first time it faults by a
+/// jump to the same work in plain x86-64 ([`zero_loop_stub`]), so a processor
+/// without `clzero` takes no exception there again.
+#[cfg(windows)]
+pub(crate) fn clzero_patch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_CLZERO_PATCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "console instructions: the clzero zeroing loop is replaced by plain code at its first fault \
+                 (LARP_CLZERO_PATCH=1)"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_CLZERO_PTR_LOOP=1` (off unless set): the title's other zeroing
+/// loop, `mov rax, ptr; add ptr, 40h; clzero; cmp ptr, limit; jb` back to
+/// the `mov`, is done whole in one exception ([`zero_ptr`]) as the first
+/// one is, instead of one exception per 64-byte line.
+#[cfg(windows)]
+pub(crate) fn clzero_ptr_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cfg!(test)
+            || std::env::var("LARP_CLZERO_PTR_LOOP").is_ok_and(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+            });
+        if on {
+            tracing::info!(
+                "console instructions: the clzero loop on a pointer register is done whole in one exception \
+                 (LARP_CLZERO_PTR_LOOP=1)"
+            );
+        }
+        on
+    })
+}
+
+/// The other zeroing loop at `rip` ([`Op::ZeroLoopPtr`]) where its head
+/// checks out and [`clzero_ptr_loop`] is on; else its `clzero` alone.
+#[cfg(windows)]
+fn ptr_loop_or_clzero(op: Op, rip: u64, end: u64) -> (Op, u64) {
+    let Op::ZeroLoopPtr { ptr, start, after, .. } = op else {
+        return (op, end);
+    };
+    let same_page = start & !(PAGE - 1) == rip & !(PAGE - 1);
+    if clzero_ptr_loop() && same_page && start < rip {
+        let len = (rip - start) as usize;
+        let mut head = [0u8; 10];
+        // SAFETY: `len` (7 to 10) bytes before `Rip`, in its page.
+        unsafe { std::ptr::copy_nonoverlapping(start as *const u8, head.as_mut_ptr(), len) };
+        if head.get(..len).is_some_and(|h| ptr_loop_head(h, start, ptr)) {
+            return (op, end);
+        }
+    }
+    (Op::Clzero { addr32: false }, after)
+}
 
 /// Decides, once and before any title code runs, whether `monitorx` and
 /// `mwaitx` are patched where they fault: when the host lacks them (on one
@@ -733,12 +925,21 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         let replacing = REPLACING.load(std::sync::atomic::Ordering::Acquire);
         // The site is remembered before `REPLACING` clears, so a patch that
         // finished after the bytes were read still shows here.
-        if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
+        if retry_undecoded(PATCHING.load(Relaxed) || clzero_patch(), replacing, WAIT_SITES.find(rip)) {
             return -1;
         }
         // An `insertq` this thread faulted on became a call meanwhile: run it.
         return if insertq_thunk::resumes(rip) { -1 } else { 0 };
     };
+    let (op, next) = ptr_loop_or_clzero(op, rip, decoded.next);
+    decoded.next = next;
+    if let Op::ZeroLoop { limit } = op
+        && clzero_patch()
+    {
+        // SAFETY: the title's code where the instruction just faulted, and
+        // its first 5 bytes as decoded. Done or not, this pass is emulated below.
+        unsafe { patch_zero_loop(rip, limit, decoded.next, bytes.get(..5).unwrap_or(&[])) };
+    }
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -808,6 +1009,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
             // SAFETY: forwarded from the caller.
             return unsafe { zero(ctx, limit, next) };
+        }
+        Op::ZeroLoopPtr { ptr, limit, start, after } => {
+            // SAFETY: forwarded from the caller.
+            return unsafe { zero_ptr(ctx, ptr, limit, start, after, next) };
         }
         Op::Rdpru => {
             // MPERF and APERF; any other register reads as zero.
@@ -887,7 +1092,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
                 High: 0,
             };
         }
-        Op::Replaced => return true,
+        Op::Replaced | Op::ClzeroPatched => return true,
         // Resumes where it faulted, to run what is there now.
         Op::Patched { .. } => return PATCHING.load(Relaxed),
     }
@@ -1072,6 +1277,145 @@ unsafe fn zero(ctx: &mut CONTEXT, limit: u64, end: u64) -> bool {
         ctx.Rip = end;
     }
     true
+}
+
+/// The other zeroing loop ([`Op::ZeroLoopPtr`]) at its `clzero`, `after`
+/// the address after it, `start` its `mov`, `end` the address after its
+/// `jb`: RAX's line is zeroed, then, while `ptr` is below `limit`, the
+/// lines from `ptr`'s on, region by region as [`zero`] does, RAX left one
+/// line behind `ptr` as the loop leaves it.
+///
+/// # Safety
+/// As [`emulate`].
+#[cfg(windows)]
+unsafe fn zero_ptr(ctx: &mut CONTEXT, ptr: usize, limit: usize, start: u64, after: u64, end: u64) -> bool {
+    let (Some(mut p), Some(limit)) = (gpr(ctx, ptr).map(|r| *r), gpr(ctx, limit).map(|r| *r)) else {
+        return false;
+    };
+    let line = ctx.Rax & !(LINE - 1);
+    if writable_end(line).is_none() {
+        return false;
+    }
+    // SAFETY: a line in a region Windows said is writable.
+    unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
+    let mut zeroed = LINE;
+    let mut rax = ctx.Rax;
+    // Not below: the `cmp` ends the loop at once.
+    let (mut rip, mut flags) = if p < limit { (after, None) } else { (end, Some(cmp_flags(p, limit))) };
+    while p < limit && rip != end && zeroed < ZERO_BUDGET {
+        let line = p & !(LINE - 1);
+        let Some(region_end) = writable_end(line) else {
+            break;
+        };
+        let fits = region_end.saturating_sub(line) / LINE;
+        let run = zero_loop_run(p, limit, fits.min((ZERO_BUDGET - zeroed) / LINE));
+        let bytes = run.iterations * LINE;
+        // SAFETY: `run.iterations` lines from `line`'s, which fit in the
+        // writable region that holds it.
+        unsafe { std::ptr::write_bytes(line as *mut u8, 0, bytes as usize) };
+        zeroed += bytes;
+        rax = run.rax.wrapping_sub(LINE);
+        p = run.rax;
+        flags = Some(run.flags);
+        rip = if run.more { start } else { end };
+    }
+    ZEROED.fetch_add(zeroed, Relaxed);
+    ctx.Rax = rax;
+    if let Some(r) = gpr(ctx, ptr) {
+        *r = p;
+    }
+    if let Some(flags) = flags {
+        ctx.EFlags = (ctx.EFlags & !ARITHMETIC) | flags;
+    }
+    ctx.Rip = rip;
+    true
+}
+
+/// port-gellhorn: [`clzero_patch`]: the zeroing loop at `at`, `end` the
+/// address after its `jb`, replaced by a jump to its [`zero_loop_stub`] over
+/// its first 5 bytes `code` (the rest is never run).
+///
+/// # Safety
+/// `at` is the loop's `clzero` in the title's code, which stays mapped, and
+/// `code` its first 5 bytes.
+#[cfg(windows)]
+unsafe fn patch_zero_loop(at: u64, limit: usize, end: u64, code: &[u8]) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let Some(sp) = span(at, 5) else {
+        return false;
+    };
+    if code.len() != 5 || REPLACING.swap(true, Acquire) {
+        return false;
+    }
+    // SAFETY: forwarded; this thread holds `REPLACING`.
+    let replaced = unsafe { patch_held(at, sp, code, |stub| zero_loop_stub(limit, stub, end)) };
+    REPLACING.store(false, Release);
+    if replaced {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            "console instruction: clzero loop replaced by plain code (LARP_CLZERO_PATCH)"
+        );
+    }
+    replaced
+}
+
+/// Writes the stub `body` into the stubs' room and patches `code` at `at`
+/// (in `sp`) to jump to it. Caller holds [`REPLACING`].
+///
+/// # Safety
+/// `at` is in mapped title code and `sp` covers `code`.
+#[cfg(windows)]
+unsafe fn patch_held(at: u64, sp: Span, code: &[u8], body: impl FnOnce(u64) -> Option<Vec<u8>>) -> bool {
+    use std::sync::atomic::Ordering::Release;
+    if STUBS.load(Relaxed) == 0 {
+        STUBS.store(near(at).unwrap_or(NO_STUBS), Release);
+    }
+    let base = STUBS.load(Relaxed);
+    if base == NO_STUBS {
+        return false;
+    }
+    let used = STUBS_USED.load(Relaxed);
+    let stub = base + used;
+    let (Some(body), Some(jump)) = (body(stub), jump(at, stub)) else {
+        return false;
+    };
+    if used + body.len() as u64 > STUBS_LEN {
+        return false;
+    }
+    let mut new = [0x90u8; 16];
+    new[..5].copy_from_slice(&jump);
+    // SAFETY: room of ours that nothing runs yet; then the title's code.
+    let done = unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        FlushInstructionCache(GetCurrentProcess(), stub as *const _, body.len());
+        exchange(sp, code, &new[..code.len()]).is_ok()
+    };
+    if done {
+        STUBS_USED.store(used + (body.len() as u64).next_multiple_of(16), Relaxed);
+    }
+    done
+}
+
+/// Room for code within reach of a `jmp rel32` at `at`.
+#[cfg(windows)]
+fn near(at: u64) -> Option<u64> {
+    let at = at & !0xffff;
+    (0x10_0000..0x7000_0000u64)
+        .step_by(0x10_0000)
+        .flat_map(|d| [at.checked_sub(d), at.checked_add(d)])
+        .flatten()
+        .find_map(|place| {
+            // SAFETY: reserves free memory at that address, or fails.
+            let got = unsafe {
+                VirtualAlloc(
+                    place as *const _,
+                    STUBS_LEN as usize,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                )
+            } as u64;
+            (got != 0).then_some(got)
+        })
 }
 
 /// The general register of this number in `ctx`.

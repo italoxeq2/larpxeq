@@ -173,6 +173,8 @@ struct File {
     /// Same program compiled with its diagnostic counters (`LARP_RT_COUNTS`,
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
+    /// Sidecar DXR Tier 1.0 fallback build (compiled with LARP_NO_RAY_QUERY=1).
+    tier10: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -197,7 +199,7 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
+    hash.update(&[u8::from(switched_off()), crate::rt::fallback_scope_tag()]);
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -231,6 +233,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
+        "tier10",
+        "tier10/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -544,6 +548,35 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
     }
 }
 
+fn load_tier10_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    if !path.is_file() {
+        return None;
+    }
+    match load(path) {
+        Ok((_, mut variant)) => {
+            if variant.bindings.iter().any(|b| b.structure) {
+                *refused += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "{label} shader replacement refused: ainda contém recurso RaytracingAccelerationStructure"
+                );
+                return None;
+            }
+            // Tier 1.0 variants declare neither structure views nor heap structure reads,
+            // but preserve the .interface of the five shaders that do not go through the translator.
+            variant.views.clear();
+            variant.heap = false;
+            variant.interface.clone_from(&base.interface);
+            Some(variant)
+        }
+        Err(why) => {
+            *refused += 1;
+            tracing::warn!(file = %path.display(), "{label} shader replacement refused: {why}");
+            None
+        }
+    }
+}
+
 fn compact(
     files: HashMap<(String, &'static str), File>,
 ) -> HashMap<(ReplacementHash, &'static str), File> {
@@ -587,6 +620,18 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                 load_variant(&dir.join("rt-counts").join("heap-2097152").join(&fname), file, "counters wide", refused)
                     .map(Box::new);
             file.counted = Some(Box::new(counted));
+        }
+        if let Some(mut tier10) =
+            load_tier10_variant(&dir.join("tier10").join(&fname), file, "tier10", refused)
+        {
+            tier10.wide = load_tier10_variant(
+                &dir.join("tier10").join("heap-2097152").join(&fname),
+                file,
+                "tier10 wide",
+                refused,
+            )
+            .map(Box::new);
+            file.tier10 = Some(Box::new(tier10));
         }
     }
 }
@@ -804,6 +849,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         counted: None,
+        tier10: None,
     };
     Ok(((hash, stage), file))
 }
@@ -979,6 +1025,20 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Remove RT slots added by the original translation. Tier 1.0 shaders do not
+/// bind acceleration structures or the host's ray-tracing position resources.
+fn strip_rt_interface(host: &mut HostShader) {
+    host.root_srvs.retain(|&s| !is_rtas_slot(s));
+    host.root_uavs
+        .retain(|&s| s != SLOT_RT_COUNTS && !crate::rt::is_positions_slot(s));
+    host.user_data.retain(|u| {
+        !matches!(
+            u.root,
+            RootType::Other(kind) if kind.wrapping_sub(USER_RTAS) < u32::from(RTAS_VIEWS)
+        )
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
@@ -1061,11 +1121,18 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    let use_tier10 = crate::rt::fallback_for_shader(hash);
+    let tier10_variant = use_tier10
+        .then(|| base.tier10.as_deref().and_then(pick_heap_variant))
+        .flatten();
     // A diagnostics build's counters variant, when it has one for the heap in use.
     let o3_variant = base.counted.as_deref().and_then(pick_heap_variant).or_else(|| pick_heap_variant(base));
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
+    let using_tier10 = tier10_variant.is_some();
+    let file = if let Some(t10) = tier10_variant {
+        t10
+    } else if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
@@ -1160,6 +1227,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    if using_tier10 {
+        strip_rt_interface(&mut with);
+    }
     // Translated pure-table shaders decode raw-view shifts from `t252` bits
     // 28..29 and omit `SLOT_SHIFTS` (`t253`) from `root_srvs`. Replacement
     // HLSL shaders receive stripped `t252` words and still read `t253`, which
